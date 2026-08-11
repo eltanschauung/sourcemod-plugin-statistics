@@ -103,6 +103,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int maxlen)
 {
     RegPluginLibrary("plugin_statistics");
     CreateNative("PluginStats_Record", Native_Record);
+    CreateNative("PluginStats_GetObservedTickrate", Native_GetObservedTickrate);
+    CreateNative("PluginStats_GetExpectedTickrate", Native_GetExpectedTickrate);
     return APLRes_Success;
 }
 
@@ -233,6 +235,16 @@ public any Native_Record(Handle plugin, int numParams)
     GetPluginFilename(plugin, sourcePlugin, sizeof(sourcePlugin));
     NormalizePluginName(sourcePlugin, sizeof(sourcePlugin));
     return QueueRecord(PluginStatsRecord_Event, sourcePlugin, eventName, message, "");
+}
+
+public any Native_GetObservedTickrate(Handle plugin, int numParams)
+{
+    return g_LastObservedTickrate > 0.0 ? g_LastObservedTickrate : ExpectedTickrate();
+}
+
+public any Native_GetExpectedTickrate(Handle plugin, int numParams)
+{
+    return ExpectedTickrate();
 }
 
 public Action Command_Status(int client, int args)

@@ -28,6 +28,8 @@ public void RecordRoundWin(int winner)
 
 ```sourcepawn
 native bool PluginStats_Record(const char[] eventName, const char[] message = "");
+native float PluginStats_GetObservedTickrate();
+native float PluginStats_GetExpectedTickrate();
 ```
 
 `eventName` must contain only lowercase ASCII letters, digits, and underscores. `message` is an optional application-defined payload of up to 511 bytes. The provider derives the calling plugin name and supplies all server, map-session, timestamp, and tickrate fields. The return value reports whether the event entered the in-memory queue; it does not wait for SQL.
