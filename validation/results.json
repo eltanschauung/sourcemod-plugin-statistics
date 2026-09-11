@@ -1,0 +1,51 @@
+{
+  "prepared_date": "2026-09-11",
+  "repository": "eltanschauung/sourcemod-plugin-statistics",
+  "base_commit": "d59084cb1dc82e42291e487ed27f43cdf8316e3d",
+  "offline": {
+    "repository": "sourcemod-plugin-statistics",
+    "status": "passed",
+    "tests_run": 20,
+    "skipped": 0,
+    "failures": 0,
+    "errors": 0,
+    "scope": "Python reference models and source contracts; no Rust/SourcePawn compilation or MariaDB integration"
+  },
+  "parser_surrogate": {
+    "status": "passed",
+    "cases": 10023,
+    "accepted_valid_cases": 2746,
+    "sanitizers": [
+      "AddressSanitizer",
+      "UndefinedBehaviorSanitizer"
+    ],
+    "scope": "mechanically translated parser logic; NOT SourcePawn compilation"
+  },
+  "lexical_delimiters": {
+    "source_files_checked": 8,
+    "status": "passed",
+    "scope": "lexical balanced-delimiter check via Pygments; not syntax/type checking or compilation"
+  },
+  "native_rust_tests": {
+    "declared": 13,
+    "executed": false,
+    "reason": "Rust toolchain unavailable"
+  },
+  "rust_compilation": {
+    "performed": false,
+    "reason": "Rust toolchain unavailable"
+  },
+  "sourcepawn_compilation": {
+    "performed": false,
+    "reason": "SourcePawn toolchain unavailable"
+  },
+  "mysql_mariadb_integration": {
+    "performed": false
+  },
+  "tf2_integration": {
+    "performed": false
+  },
+  "performance_benchmarks": {
+    "performed": false
+  }
+}

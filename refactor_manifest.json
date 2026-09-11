@@ -1,0 +1,98 @@
+{
+  "format_version": 1,
+  "package_type": "source_overlay",
+  "prepared_date": "2026-09-11",
+  "repository": "eltanschauung/sourcemod-plugin-statistics",
+  "base_commit": "d59084cb1dc82e42291e487ed27f43cdf8316e3d",
+  "schema_version": 1,
+  "required_unchanged_files": [
+    "Cargo.lock",
+    "migrations/001_initial.sql",
+    "sourcemod/scripting/include/plugin_statistics.inc",
+    "SourceMod SDK and Socket extension includes"
+  ],
+  "archive_root": "original repository root; merge files without deleting unchanged directories",
+  "rust_minimum": "1.89",
+  "python_tools_minimum": "3.11",
+  "native_build_validated": false,
+  "notes_file": "WhaleTracker_and_plugin_statistics_refactor.md (delivered separately)",
+  "file_hash_algorithm": "SHA-256",
+  "manifest_self_excluded": true,
+  "locally_verified_base_blob": {
+    "src/main.rs": "f3d042b24327e0e31c0af67a088b2efe7dc79298"
+  },
+  "files": [
+    {
+      "path": "Cargo.toml",
+      "bytes": 512,
+      "sha256": "2b37552a70c1da1e399dee769fe16cb862516d079bc72d77920207f122a30388"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 35149,
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    {
+      "path": "sourcemod/scripting/plugin_statistics/response_parser.sp",
+      "bytes": 6280,
+      "sha256": "904df1bf0ff877e65e83f489154bc96151f3486f309fc2e21cabdc0cd2f3589d"
+    },
+    {
+      "path": "sourcemod/scripting/plugin_statistics/runtime.sp",
+      "bytes": 6574,
+      "sha256": "8cb2f25f978f857f5155f66d8e360a3e597076dcb50629d252a5729b45a89595"
+    },
+    {
+      "path": "sourcemod/scripting/plugin_statistics/transport.sp",
+      "bytes": 15777,
+      "sha256": "e444529a9eeb555e801264cffe54cc65f8f869a304b7ee49fba6122a6e5784fe"
+    },
+    {
+      "path": "sourcemod/scripting/plugin_statistics.sp",
+      "bytes": 9579,
+      "sha256": "2f3f9ec03cfde6ea4f2604f3a2c7485e91b5f071642962243a5388722eea215d"
+    },
+    {
+      "path": "src/database_lock.rs",
+      "bytes": 2315,
+      "sha256": "5992b2ed0197f003b1dcf7f564d3763f8b9a23117fad6dcdc1b605efe451fbec"
+    },
+    {
+      "path": "src/journal_lock.rs",
+      "bytes": 1437,
+      "sha256": "73868f0a9dfc53ca9e9666cab4bcd472cec2488b32689d604a22a7c8b31a6f14"
+    },
+    {
+      "path": "src/main.rs",
+      "bytes": 87221,
+      "sha256": "a75365db84c94ce218a7178ad5c0dcbda1d95713135cb8474fbd12a233934c10"
+    },
+    {
+      "path": "src/runtime_limits.rs",
+      "bytes": 3524,
+      "sha256": "be882a52ad27782ec669c64dc94302cdd88f53f8bc98bd9715b7d49d0995dd62"
+    },
+    {
+      "path": "tests/parser_harness.py",
+      "bytes": 6491,
+      "sha256": "fbfcc7629955b2e90cb5cf86bf83ee1ce11b6b45d18acf2229ab0c9f99978254"
+    },
+    {
+      "path": "tests/validate_offline.py",
+      "bytes": 16587,
+      "sha256": "97548dd95940c213118eb73284adfd15013c17adfc1cc70db534c589b3694e07"
+    },
+    {
+      "path": "tools/check_build.py",
+      "bytes": 3207,
+      "sha256": "768dcc39ff8af73ce6a4505f9b65387c1521d06da696195ced6aa8a61482d323"
+    },
+    {
+      "path": "validation/results.json",
+      "bytes": 1394,
+      "sha256": "369fb912d6d9b2560abe8133f76c51c4ba4964b02a9c79a16af36930f6a585bf"
+    }
+  ],
+  "source_file_count": 8,
+  "payload_file_count": 14
+}

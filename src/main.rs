@@ -8,7 +8,13 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod database_lock;
+mod journal_lock;
+mod runtime_limits;
+use journal_lock::JournalLock;
+use runtime_limits::{ConnectionLimit, DeadlineStream};
 
 const DEFAULT_MAX_FRAME_BYTES: usize = 32768;
 const DEFAULT_MAX_INBOUND_EVENTS: usize = 512;
@@ -18,6 +24,7 @@ const DEFAULT_PENDING_JOURNAL_PATH: &str = "statistics_pending_journal.log";
 const DEFAULT_PENDING_JOURNAL_COMPACT_BYTES: u64 = 16 * 1024 * 1024;
 const PENDING_JOURNAL_COMPACT_CHECK_EVERY: u64 = 1024;
 const SCHEMA_VERSION: u32 = 1;
+static NEXT_GENERATED_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct Config {
@@ -38,6 +45,9 @@ struct Config {
     pending_journal_compact_bytes: u64,
     debug: bool,
     auth_token: String,
+    max_clients: usize,
+    frame_timeout: Duration,
+    ack_timeout: Duration,
 }
 
 impl Config {
@@ -51,9 +61,9 @@ impl Config {
             db_user: env::var("PLUGIN_STATS_DB_USER").unwrap_or_else(|_| "root".to_string()),
             db_pass: env::var("PLUGIN_STATS_DB_PASS").unwrap_or_default(),
             flush_interval: Duration::from_millis(
-                env_u64("PLUGIN_STATS_FLUSH_INTERVAL_MS", 500).max(1),
+                env_u64("PLUGIN_STATS_FLUSH_INTERVAL_MS", 500).clamp(1, 60_000),
             ),
-            max_batch_rows: env_usize("PLUGIN_STATS_MAX_BATCH_ROWS", 500).max(1),
+            max_batch_rows: env_usize("PLUGIN_STATS_MAX_BATCH_ROWS", 500).clamp(1, 4096),
             queue_limit: env_usize("PLUGIN_STATS_QUEUE_LIMIT", 50_000).clamp(1, 1_000_000),
             require_localhost: env_bool("PLUGIN_STATS_REQUIRE_LOCALHOST", true),
             max_frame_bytes: env_usize("PLUGIN_STATS_MAX_FRAME_BYTES", DEFAULT_MAX_FRAME_BYTES)
@@ -71,11 +81,18 @@ impl Config {
             ),
             debug: env_bool("PLUGIN_STATS_DEBUG", false),
             auth_token: env::var("PLUGIN_STATS_AUTH_TOKEN").unwrap_or_default(),
+            max_clients: env_usize("PLUGIN_STATS_MAX_CLIENTS", 32).clamp(1, 1024),
+            frame_timeout: Duration::from_secs(
+                env_u64("PLUGIN_STATS_FRAME_TIMEOUT_SECS", 90).clamp(1, 3600),
+            ),
+            ack_timeout: Duration::from_secs(
+                env_u64("PLUGIN_STATS_ACK_TIMEOUT_SECS", 30).clamp(1, 3600),
+            ),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 struct StatsEvent {
     #[serde(default)]
     table: String,
@@ -142,6 +159,11 @@ struct QueuedEvent {
 #[derive(Default)]
 struct QueueState {
     events: VecDeque<QueuedEvent>,
+    // Leased rows continue to occupy capacity until committed or put back.
+    in_flight: usize,
+    // Producers reserve capacity before doing journal I/O outside the queue lock.
+    reserved: usize,
+    active_ids: HashSet<String>,
     dropped: u64,
 }
 
@@ -195,7 +217,10 @@ impl BatchCompletion {
 
     fn finish(&self, success: bool) {
         let mut state = self.state.lock().expect("batch completion mutex poisoned");
-        state.remaining = state.remaining.saturating_sub(1);
+        if state.remaining == 0 {
+            return;
+        }
+        state.remaining -= 1;
         if success {
             state.executed += 1;
         } else {
@@ -206,21 +231,24 @@ impl BatchCompletion {
         }
     }
 
-    fn wait(&self) -> BatchCompletionSnapshot {
-        let mut state = self
-            .state
-            .lock()
-            .expect("batch completion wait mutex poisoned");
+    fn wait(&self, timeout: Duration) -> Option<BatchCompletionSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().expect("batch completion mutex poisoned");
         while state.remaining > 0 {
-            state = self
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, _) = self
                 .notify
-                .wait(state)
+                .wait_timeout(state, remaining)
                 .expect("batch completion wait failed");
+            state = next;
         }
-        BatchCompletionSnapshot {
+        Some(BatchCompletionSnapshot {
             executed: state.executed,
             db_errors: state.db_errors,
-        }
+        })
     }
 }
 
@@ -367,6 +395,9 @@ impl DeadLetterWriter {
 struct PendingJournal {
     file: Option<Mutex<File>>,
     path: Option<String>,
+    _process_lock: Option<JournalLock>,
+    publish: Mutex<()>,
+    max_pending: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -393,7 +424,7 @@ enum PendingJournalRecord {
         event_id: String,
         #[serde(default, alias = "table")]
         source_plugin: String,
-        event: StatsEvent,
+        event: Box<StatsEvent>,
         batch_id: Option<u64>,
         ts_ms: u64,
     },
@@ -404,62 +435,99 @@ enum PendingJournalRecord {
 }
 
 impl PendingJournal {
-    fn from_env() -> Result<Self, String> {
+    fn from_env(max_pending: usize) -> Result<Self, String> {
         let path = env::var("PLUGIN_STATS_PENDING_JOURNAL_PATH")
             .unwrap_or_else(|_| DEFAULT_PENDING_JOURNAL_PATH.to_string());
+        Self::open_path(path, max_pending)
+    }
+
+    fn open_path(path: String, max_pending: usize) -> Result<Self, String> {
         if path.trim().is_empty() {
-            println!("[statistics] pending journal disabled");
             return Ok(Self {
                 file: None,
                 path: None,
+                _process_lock: None,
+                publish: Mutex::new(()),
+                max_pending,
             });
         }
-
-        let file = OpenOptions::new()
+        let process_lock = JournalLock::acquire(std::path::Path::new(&path))?;
+        let file = private_file_options()
             .create(true)
             .append(true)
             .read(true)
             .open(&path)
             .map_err(|err| format!("failed to open pending journal {path}: {err}"))?;
-        println!("[statistics] pending journal path={path}");
+        file.sync_all().map_err(|err| err.to_string())?;
+        sync_journal_parent(&path)?;
         Ok(Self {
             file: Some(Mutex::new(file)),
             path: Some(path),
+            _process_lock: Some(process_lock),
+            publish: Mutex::new(()),
+            max_pending,
         })
     }
 
-    fn append_pending(
-        &self,
-        event_id: &str,
-        source_plugin: &str,
-        event: &StatsEvent,
-        batch_id: Option<u64>,
-    ) -> Result<(), String> {
-        self.append_record(&PendingJournalRecord::Pending {
-            event_id: event_id.to_string(),
-            source_plugin: source_plugin.to_string(),
-            event: event.clone(),
-            batch_id,
-            ts_ms: now_ms_u64(),
-        })
+    fn append_pending_batch(&self, items: &[QueuedEvent]) -> Result<(), String> {
+        if self.file.is_none() || items.is_empty() {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        for item in items {
+            if let Some(event_id) = &item.event_id {
+                serde_json::to_writer(
+                    &mut bytes,
+                    &PendingJournalRecord::Pending {
+                        event_id: event_id.clone(),
+                        source_plugin: item.source_plugin.clone(),
+                        event: Box::new(item.event.clone()),
+                        batch_id: item.batch_id,
+                        ts_ms: now_ms_u64(),
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+                bytes.push(b'\n');
+            }
+        }
+        self.append_bytes(&bytes)
     }
 
-    fn append_done(&self, event_id: &str) -> Result<(), String> {
-        self.append_record(&PendingJournalRecord::Done {
-            event_id: event_id.to_string(),
-            ts_ms: now_ms_u64(),
-        })
+    fn append_done_batch(&self, ids: &[&str]) -> Result<(), String> {
+        if self.file.is_none() || ids.is_empty() {
+            return Ok(());
+        }
+        let timestamp = now_ms_u64();
+        let mut bytes = Vec::new();
+        for id in ids {
+            serde_json::to_writer(
+                &mut bytes,
+                &PendingJournalRecord::Done {
+                    event_id: (*id).to_string(),
+                    ts_ms: timestamp,
+                },
+            )
+            .map_err(|err| err.to_string())?;
+            bytes.push(b'\n');
+        }
+        self.append_bytes(&bytes)
     }
 
-    fn append_record(&self, record: &PendingJournalRecord) -> Result<(), String> {
+    fn append_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         let Some(file) = &self.file else {
             return Ok(());
         };
-
         let mut file = file.lock().expect("pending journal mutex poisoned");
-        serde_json::to_writer(&mut *file, record).map_err(|err| err.to_string())?;
-        file.write_all(b"\n").map_err(|err| err.to_string())?;
-        file.flush().map_err(|err| err.to_string())?;
+        let original_len = file.metadata().map_err(|err| err.to_string())?.len();
+        if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_data()) {
+            // Remove a partial record so the next append cannot fuse two JSON lines.
+            if let Err(rollback) = file.set_len(original_len).and_then(|_| file.sync_data()) {
+                // Continuing with a damaged journal could acknowledge work that cannot replay.
+                eprintln!("journal append failed: {err}; rollback failed: {rollback}");
+                std::process::abort();
+            }
+            return Err(err.to_string());
+        }
         Ok(())
     }
 
@@ -467,76 +535,103 @@ impl PendingJournal {
         let Some(path) = &self.path else {
             return JournalReplayState::default();
         };
-
         let file = match File::open(path) {
             Ok(file) => file,
             Err(err) => {
-                eprintln!("[statistics] failed to read pending journal {path}: {err}");
-                return JournalReplayState::default();
+                eprintln!("cannot read statistics journal: {err}");
+                return JournalReplayState {
+                    bad_lines: 1,
+                    ..JournalReplayState::default()
+                };
             }
         };
-
-        let mut pending = HashMap::<String, JournalPendingEvent>::new();
+        let mut reader = BufReader::new(file);
+        let mut pending = HashMap::<String, (usize, JournalPendingEvent)>::new();
         let mut recent_done = VecDeque::<String>::new();
-        let mut done_records = 0usize;
-        let mut bad_lines = 0usize;
-        let done_capacity = dedupe.capacity();
-
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                bad_lines += 1;
-                continue;
-            };
-            if line.trim().is_empty() {
+        let mut done_records = 0;
+        let mut ordinal = 0;
+        let mut bad_lines = 0;
+        let mut line = Vec::new();
+        loop {
+            match read_journal_line(&mut reader, &mut line) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(err) => {
+                    eprintln!("journal recovery stopped, file preserved: {err}");
+                    bad_lines = 1;
+                    break;
+                }
+            }
+            ordinal += 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-
-            match serde_json::from_str::<PendingJournalRecord>(&line) {
+            match serde_json::from_slice::<PendingJournalRecord>(&line) {
                 Ok(PendingJournalRecord::Pending {
                     event_id,
                     source_plugin,
-                    mut event,
+                    event,
                     batch_id,
                     ts_ms,
                 }) => {
+                    if sanitize_event_id(Some(&event_id)).as_deref() != Some(event_id.as_str()) {
+                        bad_lines = 1;
+                        break;
+                    }
+                    let mut event = *event;
                     event.event_id = Some(event_id.clone());
-                    pending.insert(
-                        event_id.clone(),
-                        JournalPendingEvent {
-                            event_id,
-                            source_plugin,
-                            event,
-                            batch_id,
-                            ts_ms,
-                        },
-                    );
+                    if let Some((_, previous)) = pending.get(&event_id) {
+                        if previous.event != event || previous.source_plugin != source_plugin {
+                            eprintln!("conflicting pending event ID: {event_id}");
+                            bad_lines = 1;
+                            break;
+                        }
+                    } else {
+                        if pending.len() >= self.max_pending {
+                            bad_lines = 1;
+                            break;
+                        }
+                        pending.insert(
+                            event_id.clone(),
+                            (
+                                ordinal,
+                                JournalPendingEvent {
+                                    event_id,
+                                    source_plugin,
+                                    event,
+                                    batch_id,
+                                    ts_ms,
+                                },
+                            ),
+                        );
+                    }
                 }
                 Ok(PendingJournalRecord::Done { event_id, .. }) => {
+                    if sanitize_event_id(Some(&event_id)).as_deref() != Some(event_id.as_str()) {
+                        bad_lines = 1;
+                        break;
+                    }
                     pending.remove(&event_id);
                     dedupe.remember(&event_id);
-                    if done_capacity > 0 {
+                    if dedupe.capacity() > 0 {
                         recent_done.push_back(event_id);
-                        while recent_done.len() > done_capacity {
+                        while recent_done.len() > dedupe.capacity() {
                             recent_done.pop_front();
                         }
                     }
                     done_records += 1;
                 }
                 Err(err) => {
-                    bad_lines += 1;
-                    eprintln!("[statistics] bad pending journal line: {err} | {line}");
+                    eprintln!("corrupt journal line {ordinal}: {err}");
+                    bad_lines = 1;
+                    break;
                 }
             }
         }
-
         let mut pending = pending.into_values().collect::<Vec<_>>();
-        pending.sort_by(|a, b| {
-            a.ts_ms
-                .cmp(&b.ts_ms)
-                .then_with(|| a.event_id.cmp(&b.event_id))
-        });
+        pending.sort_unstable_by_key(|(ordinal, _)| *ordinal);
         JournalReplayState {
-            pending,
+            pending: pending.into_iter().map(|(_, item)| item).collect(),
             recent_done: recent_done.into_iter().collect(),
             done_records,
             bad_lines,
@@ -568,7 +663,6 @@ impl PendingJournal {
         };
 
         let mut file = file_mutex.lock().expect("pending journal mutex poisoned");
-        file.sync_all().map_err(|err| err.to_string())?;
         if file.metadata().map_err(|err| err.to_string())?.len() < minimum_bytes {
             return Ok(false);
         }
@@ -584,18 +678,29 @@ impl PendingJournal {
         path: &str,
         state: &JournalReplayState,
     ) -> Result<(), String> {
+        if state.bad_lines > 0 {
+            return Err(
+                "refusing to compact a corrupt or unreadable journal; preserve and repair it first"
+                    .into(),
+            );
+        }
         file.sync_all().map_err(|err| err.to_string())?;
 
         let tmp_path = format!("{path}.compact.{}", now_ms_u64());
         let result = (|| -> Result<(), String> {
-            let mut tmp = File::create(&tmp_path).map_err(|err| err.to_string())?;
+            let mut tmp = private_file_options()
+                .create_new(true)
+                .append(true)
+                .read(true)
+                .open(&tmp_path)
+                .map_err(|err| err.to_string())?;
             for pending in &state.pending {
                 serde_json::to_writer(
                     &mut tmp,
                     &PendingJournalRecord::Pending {
                         event_id: pending.event_id.clone(),
                         source_plugin: pending.source_plugin.clone(),
-                        event: pending.event.clone(),
+                        event: Box::new(pending.event.clone()),
                         batch_id: pending.batch_id,
                         ts_ms: pending.ts_ms,
                     },
@@ -616,12 +721,19 @@ impl PendingJournal {
             }
             tmp.sync_all().map_err(|err| err.to_string())?;
             fs::rename(&tmp_path, path).map_err(|err| err.to_string())?;
-            *file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .read(true)
-                .open(path)
-                .map_err(|err| err.to_string())?;
+            // Keep the already-open replacement; reopening after rename can fail and
+            // strand future writes on the unlinked old inode.
+            *file = tmp;
+            #[cfg(unix)]
+            {
+                let parent = std::path::Path::new(path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|err| err.to_string())?;
+            }
             Ok(())
         })();
 
@@ -629,6 +741,54 @@ impl PendingJournal {
             let _ = fs::remove_file(&tmp_path);
         }
         result
+    }
+}
+
+fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn sync_journal_parent(path: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_journal_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> std::io::Result<bool> {
+    line.clear();
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return if line.is_empty() {
+                Ok(false)
+            } else {
+                Err(std::io::Error::other("torn journal record"))
+            };
+        }
+        let newline = bytes.iter().position(|byte| *byte == b'\n');
+        let count = newline.map(|at| at + 1).unwrap_or(bytes.len());
+        if line.len().saturating_add(count) > 1024 * 1024 {
+            return Err(std::io::Error::other("oversized journal record"));
+        }
+        line.extend_from_slice(&bytes[..count]);
+        reader.consume(count);
+        if newline.is_some() {
+            return Ok(true);
+        }
     }
 }
 
@@ -706,6 +866,10 @@ struct HealthResponse<'a> {
 
 fn main() {
     let config = Config::from_env();
+    if !config.require_localhost && config.auth_token.is_empty() {
+        eprintln!("non-loopback clients require PLUGIN_STATS_AUTH_TOKEN");
+        std::process::exit(2);
+    }
     if !config.db_driver.eq_ignore_ascii_case("mysql") {
         eprintln!(
             "unsupported PLUGIN_STATS_DB_DRIVER={} (only mysql is currently supported)",
@@ -713,6 +877,11 @@ fn main() {
         );
         std::process::exit(2);
     }
+
+    let listener = TcpListener::bind(&config.bind).unwrap_or_else(|err| {
+        eprintln!("failed to bind {}: {err}", config.bind);
+        std::process::exit(1);
+    });
 
     let pool = match create_pool(&config) {
         Ok(pool) => pool,
@@ -730,7 +899,7 @@ fn main() {
     let stats = Arc::new(ServiceStats::default());
     let dedupe = Arc::new(DedupeCache::new(config.dedupe_events));
     let dead_letters = Arc::new(DeadLetterWriter::from_env());
-    let pending_journal = match PendingJournal::from_env() {
+    let pending_journal = match PendingJournal::from_env(config.queue_limit) {
         Ok(journal) => Arc::new(journal),
         Err(err) => {
             eprintln!("failed to initialize pending journal: {err}");
@@ -759,11 +928,6 @@ fn main() {
         stats.clone(),
     );
 
-    let listener = TcpListener::bind(&config.bind).unwrap_or_else(|err| {
-        eprintln!("failed to bind {}: {err}", config.bind);
-        std::process::exit(1);
-    });
-
     println!(
         "plugin-statisticsd listening on {} with queue_limit={} max_batch_rows={} flush_interval_ms={} journal_compact_bytes={} max_frame_bytes={} max_inbound_events={} dedupe_events={} auth_required={} debug={}",
         config.bind,
@@ -778,29 +942,45 @@ fn main() {
         config.debug as u8,
     );
 
+    let connection_limit = ConnectionLimit::new(config.max_clients);
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let Some(permit) = connection_limit.try_acquire() else {
+                    // Drop the unaccepted connection. It owns no queued work.
+                    drop(stream);
+                    continue;
+                };
                 let cfg = config.clone();
                 let q = queue.clone();
                 let d = dedupe.clone();
                 let pj = pending_journal.clone();
                 let s = stats.clone();
-                thread::spawn(move || {
-                    if let Err(err) = handle_client(stream, cfg, q, d, pj, s) {
-                        if !matches!(
-                            err.kind(),
-                            std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::ConnectionAborted
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::UnexpectedEof
-                        ) {
-                            eprintln!("client handler error: {err}");
-                        }
-                    }
-                });
+                if let Err(err) =
+                    thread::Builder::new()
+                        .name("stats-client".into())
+                        .spawn(move || {
+                            let _permit = permit;
+                            if let Err(err) = handle_client(stream, cfg, q, d, pj, s) {
+                                if !matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionAborted
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::UnexpectedEof
+                                ) {
+                                    eprintln!("client handler error: {err}");
+                                }
+                            }
+                        })
+                {
+                    eprintln!("failed to spawn client handler: {err}");
+                }
             }
-            Err(err) => eprintln!("accept failed: {err}"),
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -811,13 +991,30 @@ fn create_pool(config: &Config) -> mysql::Result<Pool> {
         .tcp_port(config.db_port)
         .db_name(Some(config.db_name.clone()))
         .user(Some(config.db_user.clone()))
-        .pass(Some(config.db_pass.clone()));
+        .pass(Some(config.db_pass.clone()))
+        .tcp_connect_timeout(Some(Duration::from_secs(5)))
+        .read_timeout(Some(Duration::from_secs(
+            env_u64("PLUGIN_STATS_DB_IO_TIMEOUT_SECS", 30).clamp(1, 3600),
+        )))
+        .write_timeout(Some(Duration::from_secs(
+            env_u64("PLUGIN_STATS_DB_IO_TIMEOUT_SECS", 30).clamp(1, 3600),
+        )))
+        .pool_opts(mysql::PoolOpts::default().with_constraints(
+            mysql::PoolConstraints::new(1, 2).expect("valid statistics pool bounds"),
+        ));
 
     Pool::new(builder)
 }
 
-fn ensure_schema(pool: &Pool) -> mysql::Result<()> {
-    let mut conn = pool.get_conn()?;
+fn ensure_schema(pool: &Pool) -> Result<(), String> {
+    let conn = pool.get_conn().map_err(|err| err.to_string())?;
+    database_lock::with_named_lock(conn, "plugin-stats-schema", 30, |conn| {
+        ensure_schema_on_connection(conn).map_err(|err| err.to_string())
+    })?
+    .ok_or_else(|| "statistics schema lock was not acquired".to_string())
+}
+
+fn ensure_schema_on_connection(conn: &mut PooledConn) -> mysql::Result<()> {
     conn.query_drop(
         "CREATE TABLE IF NOT EXISTS plugin_statistics_schema_migrations (
             version INT UNSIGNED NOT NULL PRIMARY KEY,
@@ -861,6 +1058,8 @@ fn handle_client(
     pending_journal: Arc<PendingJournal>,
     stats: Arc<ServiceStats>,
 ) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_nodelay(true)?;
     let peer = stream.peer_addr()?;
 
     if config.require_localhost && !is_loopback(peer.ip()) {
@@ -878,13 +1077,14 @@ fn handle_client(
     }
 
     let reader_stream = stream.try_clone()?;
-    let mut reader = BufReader::new(reader_stream);
+    let mut reader = BufReader::new(DeadlineStream::new(reader_stream, config.frame_timeout));
     let mut authenticated = false;
     let mut connection_server_id = String::new();
     let mut connection_server_name = String::new();
     let mut frame = Vec::with_capacity(4096);
 
     loop {
+        reader.get_mut().begin_frame(config.frame_timeout);
         match read_protocol_frame(&mut reader, config.max_frame_bytes, &mut frame)? {
             FrameRead::Eof => return Ok(()),
             FrameRead::TooLong => {
@@ -1052,14 +1252,24 @@ fn handle_client(
                     }
                 };
 
-                let completion = enqueue
-                    .completion
-                    .as_ref()
-                    .map(|completion| completion.wait())
-                    .unwrap_or(BatchCompletionSnapshot {
+                let completion = match &enqueue.completion {
+                    Some(completion) => match completion.wait(config.ack_timeout) {
+                        Some(snapshot) => snapshot,
+                        None => {
+                            // This does NOT cancel accepted work or report it as committed.
+                            send_json_line(&mut stream, &ErrorResponse {
+                                r#type: "error", batch_id,
+                                message: "commit acknowledgement timed out; retry with the same event IDs",
+                                ts: now_unix_u64(),
+                            })?;
+                            return Ok(());
+                        }
+                    },
+                    None => BatchCompletionSnapshot {
                         executed: 0,
                         db_errors: 0,
-                    });
+                    },
+                };
                 if config.debug {
                     println!(
                         "batch {:?}: accepted {}/{} events, executed={}, db_errors={} queue_depth={} sent_at={}",
@@ -1146,6 +1356,8 @@ fn handle_client(
     }
 }
 
+// Keeping admission dependencies explicit makes ownership reviewable at the call site.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_events(
     queue: &SharedQueue,
     config: &Config,
@@ -1158,6 +1370,10 @@ fn enqueue_events(
     pending_journal: &PendingJournal,
     stats: &ServiceStats,
 ) -> Result<EnqueueResult, EnqueueError> {
+    let _publisher = pending_journal
+        .publish
+        .lock()
+        .expect("publication mutex poisoned");
     let mut accepted_events = Vec::new();
 
     for mut event in events {
@@ -1189,12 +1405,25 @@ fn enqueue_events(
         );
 
         normalize_event(&mut event);
+        if event
+            .event_id
+            .as_deref()
+            .is_some_and(|raw| sanitize_event_id(Some(raw)).as_deref() != Some(raw))
+        {
+            return Err(EnqueueError {
+                message: "invalid event_id; entire batch rejected",
+                queued: queue_depth(queue),
+                incoming: accepted_events.len() + 1,
+                limit: config.queue_limit,
+            });
+        }
         let event_id = sanitize_event_id(event.event_id.as_deref()).or_else(|| {
             Some(format!(
-                "rust-{}-{}-{}",
+                "rust-{}-{}-{}-{}",
+                std::process::id(),
                 event.host_port,
                 now_ms_u64(),
-                accepted_events.len()
+                NEXT_GENERATED_EVENT_ID.fetch_add(1, Ordering::Relaxed)
             ))
         });
         event.event_id = event_id.clone();
@@ -1215,10 +1444,29 @@ fn enqueue_events(
         });
     }
 
-    let accepted = accepted_events.len();
     let (lock, cvar) = &**queue;
     let mut state = lock.lock().expect("queue mutex poisoned");
-    let queued = state.events.len();
+    accepted_events.retain(|item| {
+        !item
+            .event_id
+            .as_deref()
+            .is_some_and(|id| dedupe.contains(id))
+    });
+    let accepted = accepted_events.len();
+    let queued = state.events.len() + state.in_flight + state.reserved;
+    let ids: HashSet<_> = accepted_events
+        .iter()
+        .filter_map(|item| item.event_id.as_ref())
+        .cloned()
+        .collect();
+    if ids.len() != accepted || ids.iter().any(|id| state.active_ids.contains(id)) {
+        return Err(EnqueueError {
+            message: "duplicate or pending event_id; retry the same IDs later",
+            queued,
+            incoming: accepted,
+            limit: config.queue_limit,
+        });
+    }
     if accepted > 0 && queued.saturating_add(accepted) > config.queue_limit {
         stats
             .dropped_events
@@ -1231,29 +1479,24 @@ fn enqueue_events(
         });
     }
 
-    for item in &accepted_events {
-        if let Some(event_id) = item.event_id.as_deref() {
-            if let Err(err) = pending_journal.append_pending(
-                event_id,
-                &item.source_plugin,
-                &item.event,
-                item.batch_id,
-            ) {
-                stats
-                    .dropped_events
-                    .fetch_add(accepted as u64, Ordering::Relaxed);
-                eprintln!(
-                    "failed to append pending journal event_id={} batch_id={:?}: {}",
-                    event_id, item.batch_id, err
-                );
-                return Err(EnqueueError {
-                    message: "journal write failed",
-                    queued,
-                    incoming: accepted,
-                    limit: config.queue_limit,
-                });
-            }
+    state.reserved += accepted;
+    state.active_ids.extend(ids.iter().cloned());
+    drop(state);
+    // Journal serialization and disk flushes must not block queue inspection or the writer.
+    let journal_result = pending_journal.append_pending_batch(&accepted_events);
+    let mut state = lock.lock().expect("queue mutex poisoned");
+    state.reserved -= accepted;
+    if let Err(err) = journal_result {
+        for id in &ids {
+            state.active_ids.remove(id);
         }
+        eprintln!("failed to append pending batch {batch_id:?}: {err}");
+        return Err(EnqueueError {
+            message: "journal write failed",
+            queued,
+            incoming: accepted,
+            limit: config.queue_limit,
+        });
     }
 
     let completion = (accepted > 0).then(|| Arc::new(BatchCompletion::new(accepted)));
@@ -1283,29 +1526,46 @@ fn spawn_writer(
     stats: Arc<ServiceStats>,
 ) {
     thread::spawn(move || {
-        let mut cache = WriterCache::default();
-        loop {
-            let batch = take_batch(&queue, config.flush_interval, config.max_batch_rows);
-            if batch.is_empty() {
-                continue;
-            }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cache = WriterCache::default();
+            loop {
+                let batch = take_batch(&queue, config.flush_interval, config.max_batch_rows);
+                if batch.is_empty() {
+                    continue;
+                }
 
-            let (rows, failed) = write_batch(
-                &pool,
-                &mut cache,
-                batch,
-                &dedupe,
-                &pending_journal,
-                &stats,
-                config.pending_journal_compact_bytes,
-            );
-            if rows > 0 && config.debug {
-                println!("wrote {rows} statistics row(s)");
+                let retiring_ids: Vec<_> = batch
+                    .iter()
+                    .filter_map(|item| item.event_id.clone())
+                    .collect();
+                let (rows, failed) = write_batch(
+                    &pool,
+                    &mut cache,
+                    batch,
+                    &dedupe,
+                    &pending_journal,
+                    &stats,
+                    config.pending_journal_compact_bytes,
+                );
+                if rows > 0 {
+                    let mut state = queue.0.lock().expect("queue mutex poisoned");
+                    state.in_flight -= rows;
+                    for id in retiring_ids {
+                        state.active_ids.remove(&id);
+                    }
+                }
+                if rows > 0 && config.debug {
+                    println!("wrote {rows} statistics row(s)");
+                }
+                if !failed.is_empty() {
+                    requeue_front(&queue, &config, failed);
+                    thread::sleep(Duration::from_secs(2));
+                }
             }
-            if !failed.is_empty() {
-                requeue_front(&queue, &config, failed);
-                thread::sleep(Duration::from_secs(2));
-            }
+        }));
+        if result.is_err() {
+            eprintln!("fatal: statistics writer panicked; restart and recover the journal");
+            std::process::abort();
         }
     });
 }
@@ -1322,6 +1582,7 @@ fn take_batch(queue: &SharedQueue, interval: Duration, max_rows: usize) -> Vec<Q
     }
 
     let count = state.events.len().min(max_rows.max(1));
+    state.in_flight += count;
     state.events.drain(..count).collect()
 }
 
@@ -1329,10 +1590,11 @@ fn requeue_front(queue: &SharedQueue, config: &Config, mut batch: Vec<QueuedEven
     let (lock, cvar) = &**queue;
     let mut state = lock.lock().expect("queue mutex poisoned");
 
-    while state.events.len() + batch.len() > config.queue_limit {
-        state.events.pop_back();
-        state.dropped += 1;
-    }
+    // Capacity was reserved by take_batch; retry must never discard newer work.
+    state.in_flight -= batch.len();
+    debug_assert!(
+        state.events.len() + state.in_flight + state.reserved + batch.len() <= config.queue_limit
+    );
 
     while let Some(event) = batch.pop() {
         state.events.push_front(event);
@@ -1378,9 +1640,11 @@ fn write_batch(
             oldest_age,
             err
         );
+        drop(conn.unwrap());
         return (0, batch);
     }
 
+    drop(conn);
     let total = batch.len();
     finish_written_events(
         batch,
@@ -1399,14 +1663,23 @@ fn finish_written_events(
     stats: &ServiceStats,
     pending_journal_compact_bytes: u64,
 ) {
-    let mut journal_rows = 0u64;
+    let ids: Vec<_> = items
+        .iter()
+        .filter_map(|item| item.event_id.as_deref())
+        .collect();
+    let mut delay = Duration::from_millis(250);
+    // SQL has committed. A marker failure must hold ACKs and retry only the
+    // journal, not re-execute the already committed database batch.
+    while let Err(err) = pending_journal.append_done_batch(&ids) {
+        eprintln!("statistics SQL committed; completion markers not durable yet: {err}");
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+    let journal_rows = ids.len() as u64;
+    drop(ids);
     for item in items {
         if let Some(event_id) = item.event_id.as_deref() {
-            if let Err(err) = pending_journal.append_done(event_id) {
-                eprintln!("failed to mark journal done event_id={event_id}: {err}");
-            }
             dedupe.remember(event_id);
-            journal_rows += 1;
         }
         stats.executed_events.fetch_add(1, Ordering::Relaxed);
         if let Some(completion) = &item.completion {
@@ -1467,6 +1740,10 @@ fn write_records(
     cache: &mut WriterCache,
     items: &[QueuedEvent],
 ) -> mysql::Result<()> {
+    // The cache is an optimization, not an unbounded history of every map ever seen.
+    if cache.session_ids.len() > 4096 || cache.server_ids.len() > 4096 {
+        cache.clear();
+    }
     let mut transaction = conn.start_transaction(TxOpts::default())?;
     let mut event_rows = Vec::new();
     let mut tick_rows = Vec::new();
@@ -1599,10 +1876,11 @@ fn start_session<Q: Queryable>(
 ) -> mysql::Result<()> {
     let stale_sessions = conn.exec_map(
         "SELECT id, started_at FROM plugin_statistics_map_sessions \
-         WHERE server_id = :server_id AND ended_at IS NULL AND id <> :session_id",
+         WHERE server_id = :server_id AND ended_at IS NULL AND id <> :session_id AND started_at < :incoming_started_at",
         params! {
             "server_id" => server_id,
             "session_id" => session_id,
+            "incoming_started_at" => if event.session_started_at > 0 { event.session_started_at } else { event.occurred_at },
         },
         |(id, started_at): (u64, i64)| (id, started_at),
     )?;
@@ -1778,6 +2056,13 @@ fn replay_pending_journal(
     stats: &ServiceStats,
 ) -> Result<(), String> {
     let replay = pending_journal.load_replay_state(dedupe);
+    if replay.pending.len() > config.queue_limit {
+        return Err(format!(
+            "journal has {} pending records; queue limit {} is too small; no records removed",
+            replay.pending.len(),
+            config.queue_limit
+        ));
+    }
     pending_journal.compact_from_state(&replay)?;
     stats.journal_compactions.fetch_add(1, Ordering::Relaxed);
     stats
@@ -1827,6 +2112,7 @@ fn replay_pending_journal(
             stats.dropped_events.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        state.active_ids.insert(pending.event_id.clone());
         state.events.push_back(QueuedEvent {
             source_plugin: pending.source_plugin,
             event: pending.event,
@@ -1949,18 +2235,22 @@ fn normalize_identifier(value: &str, max_chars: usize, fallback: &str) -> String
 }
 
 fn queue_depth(queue: &SharedQueue) -> usize {
-    queue.0.lock().expect("queue mutex poisoned").events.len()
+    let state = queue.0.lock().expect("queue mutex poisoned");
+    state.events.len() + state.in_flight + state.reserved
 }
 
 fn queue_depth_and_dropped(queue: &SharedQueue) -> (usize, u64) {
     let state = queue.0.lock().expect("queue mutex poisoned");
-    (state.events.len(), state.dropped)
+    (
+        state.events.len() + state.in_flight + state.reserved,
+        state.dropped,
+    )
 }
 
 fn send_json_line<T: Serialize>(stream: &mut TcpStream, value: &T) -> std::io::Result<()> {
-    serde_json::to_writer(&mut *stream, value).map_err(std::io::Error::other)?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    let mut bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1983,8 +2273,10 @@ fn read_protocol_frame<R: BufRead>(
             if out.is_empty() {
                 return Ok(FrameRead::Eof);
             }
-            trim_frame_cr(out);
-            return Ok(FrameRead::Line);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unterminated protocol frame",
+            ));
         }
 
         let newline_pos = available.iter().position(|&byte| byte == b'\n');
@@ -2035,7 +2327,7 @@ fn trim_frame_cr(frame: &mut Vec<u8>) {
 }
 
 fn protocol_auth_required(config: &Config) -> bool {
-    !config.auth_token.trim().is_empty()
+    !config.auth_token.is_empty()
 }
 
 fn protocol_auth_matches(config: &Config, provided: Option<&str>) -> bool {
@@ -2210,5 +2502,96 @@ mod tests {
         assert!(migration.contains("server_tick BIGINT NOT NULL"));
         assert!(migration.contains("expected_tickrate DECIMAL(9,3) NOT NULL"));
         assert!(migration.contains("observed_tickrate DECIMAL(9,3) NOT NULL"));
+    }
+}
+
+#[cfg(test)]
+mod concurrency_regressions {
+    use super::*;
+    fn item(id: &str) -> QueuedEvent {
+        QueuedEvent {
+            source_plugin: "test".into(),
+            event: StatsEvent {
+                event_id: Some(id.into()),
+                ..StatsEvent::default()
+            },
+            event_id: Some(id.into()),
+            batch_id: Some(1),
+            enqueued_at_ms: 123,
+            completion: None,
+        }
+    }
+    #[test]
+    fn leased_rows_are_counted_and_retries_do_not_evict() {
+        let mut cfg = Config::from_env();
+        cfg.queue_limit = 3;
+        let queue: SharedQueue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+        {
+            let mut state = queue.0.lock().unwrap();
+            state.events.push_back(item("old-a"));
+            state.events.push_back(item("old-b"));
+        }
+        let failed = take_batch(&queue, Duration::ZERO, 2);
+        queue.0.lock().unwrap().events.push_back(item("new"));
+        assert_eq!(queue_depth(&queue), 3);
+        requeue_front(&queue, &cfg, failed);
+        let state = queue.0.lock().unwrap();
+        assert_eq!(state.in_flight, 0);
+        assert_eq!(
+            state
+                .events
+                .iter()
+                .map(|item| item.event_id.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["old-a", "old-b", "new"]
+        );
+    }
+    #[test]
+    fn ack_timeout_does_not_cancel_later_completion() {
+        let completion = BatchCompletion::new(1);
+        assert!(completion.wait(Duration::ZERO).is_none());
+        completion.finish(true);
+        assert!(completion.wait(Duration::ZERO).is_some());
+    }
+    #[test]
+    fn recovery_requires_a_complete_bounded_line() {
+        let mut out = Vec::new();
+        assert!(read_journal_line(&mut std::io::Cursor::new(b"{torn"), &mut out).is_err());
+        assert!(read_protocol_frame(&mut std::io::Cursor::new(b"{torn"), 64, &mut out).is_err());
+        assert!(read_journal_line(&mut std::io::Cursor::new(b"{}\n"), &mut out).unwrap());
+    }
+    #[test]
+    fn replay_order_is_not_lexical_event_id_order() {
+        let path = std::env::temp_dir().join(format!(
+            "stats-refactor-{}-{}.jsonl",
+            std::process::id(),
+            NEXT_GENERATED_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let journal = PendingJournal::open_path(path.to_str().unwrap().into(), 10).unwrap();
+            journal
+                .append_pending_batch(&[item("event-2"), item("event-10")])
+                .unwrap();
+            let replay = journal.load_replay_state(&DedupeCache::new(10));
+            assert_eq!(replay.bad_lines, 0);
+            assert_eq!(
+                replay
+                    .pending
+                    .iter()
+                    .map(|item| item.event_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["event-2", "event-10"]
+            );
+            journal.append_done_batch(&["event-2"]).unwrap();
+            assert_eq!(
+                journal
+                    .load_replay_state(&DedupeCache::new(10))
+                    .pending
+                    .len(),
+                1
+            );
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}.lock", path.display()));
     }
 }
