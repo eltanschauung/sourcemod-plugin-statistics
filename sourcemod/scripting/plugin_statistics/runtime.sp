@@ -35,8 +35,7 @@ bool QueueRecord(PluginStatsRecordType type, const char[] sourcePlugin,
 {
     if (g_Queue == null || g_Enabled == null || !g_Enabled.BoolValue) { return false; }
     int queueMax = g_QueueMax == null ? 5000 : g_QueueMax.IntValue;
-    int retained = g_Queue.Length + (g_Inflight == null ? 0 : g_Inflight.Length);
-    if (retained >= queueMax)
+    if (g_QueueCount >= queueMax)
     {
         if (g_DroppedEvents < 2147483647) { g_DroppedEvents++; }
         return false; // Never silently evict a previously accepted record.
@@ -65,7 +64,18 @@ bool QueueRecord(PluginStatsRecordType type, const char[] sourcePlugin,
     strcopy(record.Message, sizeof(record.Message), message);
     strcopy(record.EndReason, sizeof(record.EndReason), endReason);
     BuildEventId(record.EventId, sizeof(record.EventId), record);
-    g_Queue.PushArray(record);
+    int capacity = g_Queue.Length;
+    if (g_QueueCount == capacity)
+    {
+        // Unwrap only when growing. ACK, retry and normal enqueue never
+        // shift the remaining records, even if the backend is far behind.
+        capacity = capacity == 0 ? 32 : capacity * 2;
+        g_Queue.Resize(capacity);
+        for (int i = 0; i < g_QueueHead; i++)
+            g_Queue.SwapAt(i, g_QueueCount + i);
+    }
+    g_Queue.SetArray((g_QueueHead + g_QueueCount) % capacity, record);
+    g_QueueCount++;
     return true;
 }
 
@@ -164,7 +174,8 @@ void CancelTimer(Handle &timer)
 public Action Timer_Flush(Handle timer)
 {
     if (timer != g_FlushTimer) { return Plugin_Stop; }
-    FlushQueue();
+    if (!g_AwaitingAck && (g_QueueCount > 0 || g_DroppedEvents > 0))
+        ScheduleTransportFlush();
     return Plugin_Continue;
 }
 

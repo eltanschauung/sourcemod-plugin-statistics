@@ -191,7 +191,7 @@ void HandleResponse(const char[] line)
         if (!g_AwaitingAck || !response.HasBatchId || response.BatchId != g_PendingBatchId) { return; }
         if (!response.HasDbErrors || !response.HasAccepted || !response.HasExecuted
             || response.DbErrors != 0 || response.Accepted != response.Executed
-            || response.Accepted > g_Inflight.Length)
+            || response.Accepted > g_InflightCount)
         {
             LogError("statistics backend did not confirm the complete batch");
             DisconnectSocket();
@@ -202,8 +202,12 @@ void HandleResponse(const char[] line)
         g_PendingBatchId = 0;
         g_TransportDeadline = 0.0;
         g_ReconnectDelay = 2.0;
-        g_Inflight.Clear();
-        ScheduleTransportFlush();
+        // The writer can deduplicate a retry. A successful ACK owns the
+        // entire submitted prefix, including records already persisted.
+        g_QueueCount -= g_InflightCount;
+        g_QueueHead = g_QueueCount == 0 ? 0 : (g_QueueHead + g_InflightCount) % g_Queue.Length;
+        g_InflightCount = 0;
+        if (g_QueueCount > 0 || g_DroppedEvents > 0) ScheduleTransportFlush();
     }
     else if (response.Kind == 3)
     {
@@ -232,13 +236,13 @@ void FlushQueue()
 {
     if (g_Enabled == null || !g_Enabled.BoolValue || g_Queue == null || g_AwaitingAck) { return; }
     if (!g_Connected || !g_HandshakeReady || g_Socket == null) { ConnectSocket(); return; }
-    if (g_DroppedEvents > 0 && g_Queue.Length < g_QueueMax.IntValue)
+    if (g_DroppedEvents > 0 && g_QueueCount < g_QueueMax.IntValue)
     {
         char message[128];
         Format(message, sizeof(message), "dropped=%d|queue_limit=%d", g_DroppedEvents, g_QueueMax.IntValue);
         if (QueueRecord(PluginStatsRecord_Event, "plugin_statistics", "statistics_dropped", message, "")) { g_DroppedEvents = 0; }
     }
-    if (g_Queue.Length == 0) { return; }
+    if (g_QueueCount == 0) { return; }
     char output[PLUGIN_STATS_BATCH_JSON_MAX];
     char encoded[PLUGIN_STATS_RECORD_JSON_MAX];
     int batchId = g_NextBatchId++;
@@ -247,11 +251,11 @@ void FlushQueue()
         "{\"type\":\"stats_batch\",\"batch_id\":%d,\"sent_at\":%d,\"events\":[", batchId, GetTime());
     int batchMax = g_BatchMax.IntValue;
     int sent = 0;
-    g_Inflight.Clear();
+    int capacity = g_Queue.Length;
     PluginStatsRecord record;
-    for (int i = 0; i < g_Queue.Length && sent < batchMax; i++)
+    while (sent < g_QueueCount && sent < batchMax)
     {
-        g_Queue.GetArray(i, record);
+        g_Queue.GetArray((g_QueueHead + sent) % capacity, record);
         int length = AppendRecordJson(encoded, sizeof(encoded), record);
         if (length <= 0 || length >= sizeof(encoded) - 1)
         {
@@ -263,19 +267,12 @@ void FlushQueue()
         if (sent > 0) { output[position++] = ','; }
         strcopy(output[position], sizeof(output) - position, encoded);
         position += length;
-        g_Inflight.PushArray(record);
         sent++;
     }
     if (sent == 0) { return; }
     position += Format(output[position], sizeof(output) - position, "]}\n");
-    // Transfer ownership BEFORE Send: errors can be delivered synchronously.
-    int remaining = g_Queue.Length - sent;
-    for (int i = 0; i < remaining; i++)
-    {
-        g_Queue.GetArray(i + sent, record);
-        g_Queue.SetArray(i, record);
-    }
-    g_Queue.Resize(remaining);
+    // Pin before Send: errors can be delivered synchronously.
+    g_InflightCount = sent;
     g_AwaitingAck = true;
     g_PendingBatchId = batchId;
     g_TransportDeadline = GetEngineTime() + PLUGIN_STATS_ACK_TIMEOUT;
@@ -283,7 +280,7 @@ void FlushQueue()
     g_Socket.Send(output, position);
     if (generation == g_TransportGeneration && g_Debug.BoolValue)
     {
-        LogMessage("sent statistics batch=%d records=%d bytes=%d remaining=%d", batchId, sent, position, g_Queue.Length);
+        LogMessage("sent statistics batch=%d records=%d bytes=%d remaining=%d", batchId, sent, position, g_QueueCount - g_InflightCount);
     }
 }
 
@@ -327,22 +324,7 @@ void RequeueInflight()
 {
     g_AwaitingAck = false;
     g_PendingBatchId = 0;
-    if (g_Inflight == null || g_Queue == null || g_Inflight.Length == 0) { return; }
-    int prefix = g_Inflight.Length;
-    int queued = g_Queue.Length;
-    g_Queue.Resize(queued + prefix);
-    PluginStatsRecord record;
-    for (int i = queued - 1; i >= 0; i--)
-    {
-        g_Queue.GetArray(i, record);
-        g_Queue.SetArray(i + prefix, record);
-    }
-    for (int i = 0; i < prefix; i++)
-    {
-        g_Inflight.GetArray(i, record);
-        g_Queue.SetArray(i, record);
-    }
-    g_Inflight.Clear();
+    g_InflightCount = 0;
 }
 
 void BuildServerId(char[] output, int maxlen)

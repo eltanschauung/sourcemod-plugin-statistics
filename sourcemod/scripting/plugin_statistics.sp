@@ -62,7 +62,8 @@ public Plugin myinfo =
 };
 
 ArrayList g_Queue = null;
-ArrayList g_Inflight = null;
+// The unacknowledged batch is a pinned prefix of the FIFO, not a second copy.
+int g_QueueHead, g_QueueCount, g_InflightCount;
 Handle g_FlushTimer = null;
 Handle g_TickSampleTimer = null;
 Handle g_ReconnectTimer = null;
@@ -111,7 +112,6 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int maxlen)
 public void OnPluginStart()
 {
     g_Queue = new ArrayList(sizeof(PluginStatsRecord));
-    g_Inflight = new ArrayList(sizeof(PluginStatsRecord));
     g_Enabled = CreateConVar("sm_plugin_statistics_enabled", "1", "Enable SourceMod plugin statistics.", _, true, 0.0, true, 1.0);
     g_Host = CreateConVar("sm_plugin_statistics_host", "127.0.0.1", "Rust statistics listener host.");
     g_Port = CreateConVar("sm_plugin_statistics_port", "28019", "Rust statistics listener port.", _, true, 1.0, true, 65535.0);
@@ -170,12 +170,11 @@ public void OnPluginEnd()
     CancelTimer(g_ReconnectTimer);
     StopTransportWatchdog();
     DisconnectSocket();
-    if (g_Queue != null && g_Queue.Length > 0)
+    if (g_QueueCount > 0)
     {
-        LogError("Plugin unloaded with %d unacknowledged statistics records; SourcePawn memory is not a durable spool", g_Queue.Length);
+        LogError("Plugin unloaded with %d unacknowledged statistics records; SourcePawn memory is not a durable spool", g_QueueCount);
     }
     delete g_Queue;
-    delete g_Inflight;
 }
 
 public void OnGameFrame()
@@ -233,8 +232,8 @@ public Action Command_Status(int client, int args)
 {
     ReplyToCommand(client,
         "[PluginStats] enabled=%d connected=%d acknowledged=%d queued=%d inflight=%d dropped=%d session=%s map=%s observed_tickrate=%.3f",
-        g_Enabled.BoolValue, g_Connected, !g_AwaitingAck, g_Queue.Length,
-        g_Inflight.Length, g_DroppedEvents, g_SessionKey, g_MapName, g_LastObservedTickrate);
+        g_Enabled.BoolValue, g_Connected, !g_AwaitingAck, g_QueueCount - g_InflightCount,
+        g_InflightCount, g_DroppedEvents, g_SessionKey, g_MapName, g_LastObservedTickrate);
     return Plugin_Handled;
 }
 
