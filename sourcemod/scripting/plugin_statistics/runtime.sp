@@ -31,7 +31,7 @@ void EndMapSession(const char[] reason)
 }
 
 bool QueueRecord(PluginStatsRecordType type, const char[] sourcePlugin,
-    const char[] eventName, const char[] message, const char[] endReason)
+    const char[] eventName, const char[] message, const char[] endReason, float measured = 0.0)
 {
     if (g_Queue == null || g_Enabled == null || !g_Enabled.BoolValue) { return false; }
     int queueMax = g_QueueMax == null ? 5000 : g_QueueMax.IntValue;
@@ -53,6 +53,10 @@ bool QueueRecord(PluginStatsRecordType type, const char[] sourcePlugin,
     record.ObservedTickrate = g_LastObservedTickrate > 0.0 ? g_LastObservedTickrate : record.ExpectedTickrate;
     record.SessionAverageTickrate = g_TickSampleCount > 0 ? g_TickrateTotal / float(g_TickSampleCount) : record.ObservedTickrate;
     record.SessionMinimumTickrate = g_MinimumTickrate > 0.0 ? g_MinimumTickrate : record.ObservedTickrate;
+    // Set only the event value. The periodic sample and session aggregate
+    // must continue to describe the provider's own measurements.
+    if (type == PluginStatsRecord_Event && measured > 0.0 && measured <= record.ExpectedTickrate)
+        record.ObservedTickrate = measured;
     BuildServerId(record.ServerId, sizeof(record.ServerId));
     ConVar hostname = FindConVar("hostname");
     if (hostname != null) { hostname.GetString(record.ServerName, sizeof(record.ServerName)); }

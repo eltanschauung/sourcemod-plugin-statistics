@@ -4,7 +4,7 @@
 #include <sourcemod>
 #include <socket>
 
-#define PLUGIN_STATS_VERSION "1.1.0"
+#define PLUGIN_STATS_VERSION "1.1.1"
 #define PLUGIN_STATS_DEFAULT_FLUSH_INTERVAL 5.0
 #define PLUGIN_STATS_DEFAULT_TICK_SAMPLE_INTERVAL 10.0
 #define PLUGIN_STATS_EVENT_NAME_MAX 64
@@ -215,7 +215,12 @@ public any Native_Record(Handle plugin, int numParams)
     char sourcePlugin[PLATFORM_MAX_PATH];
     GetPluginFilename(plugin, sourcePlugin, sizeof(sourcePlugin));
     NormalizePluginName(sourcePlugin, sizeof(sourcePlugin));
-    return QueueRecord(PluginStatsRecord_Event, sourcePlugin, eventName, message, "");
+    // Two-argument producers retain the previous behavior. Only the
+    // CheckLag rate event may supply a different observed interval.
+    float measured = 0.0;
+    if (numParams >= 3 && StrEqual(eventName, "tickrate_drop") && StrEqual(sourcePlugin, "checklag"))
+        measured = view_as<float>(GetNativeCell(3));
+    return QueueRecord(PluginStatsRecord_Event, sourcePlugin, eventName, message, "", measured);
 }
 
 public any Native_GetObservedTickrate(Handle plugin, int numParams)
