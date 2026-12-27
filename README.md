@@ -6,7 +6,7 @@ This is a statistics system for SourceMod server administrators familiar with pr
 
 - SourceMod 1.11 or newer
 - The SourceMod Socket extension and `socket.inc`
-- Rust 1.85 or newer
+- Rust 1.89 or newer
 - MySQL or MariaDB
 - Linux and systemd for the supplied service unit
 
